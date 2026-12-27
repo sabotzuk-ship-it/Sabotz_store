@@ -35,17 +35,45 @@ class Photos {
 
     boolean exists(String path) {
         if (!path.matches(PATH)) return false;
-        if (path.startsWith(UPLOADS) && Boolean.TRUE.equals(db.queryForObject(
-                "SELECT COUNT(*) > 0 FROM store_images WHERE name = ?", Boolean.class, path.substring(UPLOADS.length())))) return true;
+        if (path.startsWith(UPLOADS)) {
+            if (Boolean.TRUE.equals(db.queryForObject(
+                    "SELECT COUNT(*) > 0 FROM store_images WHERE name = ?", Boolean.class, path))) return true;
+            // Support rows created by older versions, which stored only the filename.
+            if (Boolean.TRUE.equals(db.queryForObject(
+                    "SELECT COUNT(*) > 0 FROM store_images WHERE name = ?", Boolean.class,
+                    path.substring(UPLOADS.length())))) return true;
+        }
         return new ClassPathResource("seed/" + path).exists();
     }
 
     void importUpload(String path) throws IOException {
         if (!path.startsWith(UPLOADS) || !path.matches(PATH)) return;
-        String name = path.substring(UPLOADS.length());
-        if (Boolean.TRUE.equals(db.queryForObject("SELECT COUNT(*) > 0 FROM store_images WHERE name = ?", Boolean.class, name))) return;
+        if (Boolean.TRUE.equals(db.queryForObject("SELECT COUNT(*) > 0 FROM store_images WHERE name = ?", Boolean.class, path))) return;
+        if (Boolean.TRUE.equals(db.queryForObject("SELECT COUNT(*) > 0 FROM store_images WHERE name = ?", Boolean.class,
+                path.substring(UPLOADS.length())))) return;
         var source = load(path);
-        db.update("INSERT INTO store_images(name, mime, content) VALUES (?, ?, ?)", name, source.mime, source.bytes);
+        db.update("INSERT INTO store_images(name, mime, content) VALUES (?, ?, ?)", path, source.mime, source.bytes);
+    }
+
+    String saveImportedPhoto(String suppliedMime, String encoded) {
+        if (!Set.of("image/jpeg", "image/png", "image/webp", "image/gif").contains(suppliedMime)) {
+            throw Catalogue.bad("Use a JPG, PNG, WebP or GIF image.");
+        }
+        final byte[] bytes;
+        try {
+            bytes = Base64.getDecoder().decode(encoded);
+        } catch (IllegalArgumentException error) {
+            throw Catalogue.bad("A product photo contains invalid base64 data.");
+        }
+        if (bytes.length == 0 || bytes.length > 5 * 1024 * 1024) {
+            throw Catalogue.bad("Each product photo must be between 1 byte and 5 MB.");
+        }
+        String detectedMime = mime(bytes);
+        if (!suppliedMime.equals(detectedMime)) throw Catalogue.bad("The photo MIME type does not match its file content.");
+        String extension = detectedMime.equals("image/jpeg") ? "jpg" : detectedMime.substring("image/".length());
+        String path = UPLOADS + UUID.randomUUID() + "." + extension;
+        db.update("INSERT INTO store_images(name, mime, content) VALUES (?, ?, ?)", path, detectedMime, bytes);
+        return path;
     }
 
     @PostMapping("/api/admin/uploads")
@@ -58,9 +86,9 @@ class Photos {
             String mime = mime(bytes);
             if (mime == null) throw Catalogue.bad("Use a JPG, PNG, WebP or GIF image.");
             String extension = mime.equals("image/jpeg") ? "jpg" : mime.substring("image/".length());
-            String name = UUID.randomUUID() + "." + extension;
+            String name = UPLOADS + UUID.randomUUID() + "." + extension;
             db.update("INSERT INTO store_images(name, mime, content) VALUES (?, ?, ?)", name, mime, bytes);
-            paths.add(UPLOADS + name);
+            paths.add(name);
         }
         return Map.of("fotos", paths);
     }
@@ -136,6 +164,10 @@ class Photos {
         if (path.matches(PATH)) {
             if (path.startsWith(UPLOADS)) {
                 var rows = db.query("SELECT mime, content FROM store_images WHERE name = ?",
+                        (rs, row) -> new Photo(rs.getString(1), rs.getBytes(2)), path);
+                if (!rows.isEmpty()) return rows.get(0);
+                // Backward compatibility for uploads saved before names included the relative path.
+                rows = db.query("SELECT mime, content FROM store_images WHERE name = ?",
                         (rs, row) -> new Photo(rs.getString(1), rs.getBytes(2)), path.substring(UPLOADS.length()));
                 if (!rows.isEmpty()) return rows.get(0);
             }
