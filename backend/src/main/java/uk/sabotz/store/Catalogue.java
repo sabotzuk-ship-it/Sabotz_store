@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.springframework.beans.factory.InitializingBean;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.sql.init.dependency.DependsOnDatabaseInitialization;
 import org.springframework.core.io.ClassPathResource;
 import org.springframework.http.HttpStatus;
@@ -20,6 +21,8 @@ import java.text.Normalizer;
 import java.time.Instant;
 import java.util.HashSet;
 import java.util.Locale;
+import java.security.MessageDigest;
+import java.nio.charset.StandardCharsets;
 import java.util.Set;
 import java.util.UUID;
 
@@ -31,11 +34,14 @@ class Catalogue implements InitializingBean {
     private final JdbcTemplate db;
     private final ObjectMapper json;
     private final Photos photos;
+    private final String importApiKey;
 
-    Catalogue(JdbcTemplate db, ObjectMapper json, Photos photos) {
+    Catalogue(JdbcTemplate db, ObjectMapper json, Photos photos,
+              @Value("${sabotz.import.api-key:}") String importApiKey) {
         this.db = db;
         this.json = json;
         this.photos = photos;
+        this.importApiKey = importApiKey == null ? "" : importApiKey;
     }
 
     @Override
@@ -154,6 +160,84 @@ class Catalogue implements InitializingBean {
         } else if (!order.has("deliveryStatus") && "manual".equals(order.path("status").asText())) {
             order.put("deliveryStatus", "ordered");
         }
+    }
+
+
+    /**
+     * Private integration endpoint used by the Yupoo importer.
+     * Unlike the browser admin endpoints, it authenticates with x-api-key.
+     */
+    @PostMapping("/api/admin/import-product")
+    @ResponseStatus(HttpStatus.CREATED)
+    @Transactional(rollbackFor = IOException.class)
+    JsonNode importProduct(@RequestHeader(value = "x-api-key", required = false) String suppliedKey,
+                           @RequestBody ObjectNode body) throws IOException {
+        if (importApiKey.isBlank() || suppliedKey == null
+                || !MessageDigest.isEqual(importApiKey.getBytes(StandardCharsets.UTF_8),
+                                          suppliedKey.getBytes(StandardCharsets.UTF_8))) {
+            throw new ResponseStatusException(HttpStatus.UNAUTHORIZED, "Invalid API key.");
+        }
+
+        String name = required(body, "nome", 140);
+        String brand = required(body, "marca", 80);
+        String category = required(body, "categoria", 60);
+        JsonNode statusNode = body.path("status");
+        String status = statusNode.isMissingNode() || statusNode.isNull()
+                ? "GALLERY PREVIEW" : statusNode.isTextual() ? statusNode.textValue().trim() : "";
+        if (status.isEmpty() || status.length() > 60) throw bad("Check the status field.");
+
+        boolean categoryExists = false;
+        for (JsonNode item : settings().path("categories")) {
+            if (category.equals(item.path("name").asText())) categoryExists = true;
+        }
+        if (!categoryExists) throw bad("Choose a valid product category.");
+
+        JsonNode price = body.path("preco");
+        if (!price.isNumber() || !Double.isFinite(price.asDouble()) || price.asDouble() < 0
+                || price.asDouble() > 10_000_000 || price.decimalValue().stripTrailingZeros().scale() > 2) {
+            throw bad("Enter a valid product price in GBP with up to two decimal places.");
+        }
+
+        JsonNode sourcingInput = body.path("sourcing");
+        if (!sourcingInput.isObject()) throw bad("Check the sourcing details.");
+        ObjectNode sourcing = validateSourcing(sourcingInput);
+
+        JsonNode incomingPhotos = body.path("photos");
+        if (!incomingPhotos.isArray() || incomingPhotos.isEmpty() || incomingPhotos.size() > 20) {
+            throw bad("Add between 1 and 20 product photos.");
+        }
+
+        ArrayNode photoPaths = json.createArrayNode();
+        for (JsonNode photo : incomingPhotos) {
+            if (!photo.isObject() || !photo.path("mime").isTextual() || !photo.path("base64").isTextual()) {
+                throw bad("Each photo must include a MIME type and base64 data.");
+            }
+            photoPaths.add(photos.saveImportedPhoto(photo.path("mime").asText(), photo.path("base64").asText()));
+        }
+
+        ArrayNode products = (ArrayNode) read("products", true);
+        Set<String> slugs = new HashSet<>();
+        for (JsonNode existing : products) slugs.add(slug(existing.path("pagina").asText()));
+        String base = Normalizer.normalize(name, Normalizer.Form.NFKD)
+                .replaceAll("\\p{M}", "").toLowerCase(Locale.ROOT)
+                .replaceAll("[^a-z0-9]+", "-").replaceAll("^-|-$", "");
+        if (base.isEmpty()) base = "product";
+        String candidate = base;
+        for (int suffix = 2; slugs.contains(candidate); suffix++) candidate = base + "-" + suffix;
+
+        ObjectNode product = json.createObjectNode();
+        product.put("id", UUID.randomUUID().toString());
+        product.put("nome", name);
+        product.put("marca", brand);
+        product.put("status", status);
+        product.put("categoria", category);
+        product.set("preco", price.deepCopy());
+        product.set("fotos", photoPaths);
+        product.put("pagina", "products/" + candidate + ".html");
+        product.set("sourcing", sourcing);
+        products.insert(0, product);
+        write("products", products);
+        return product;
     }
 
     @PostMapping("/api/admin/products")
