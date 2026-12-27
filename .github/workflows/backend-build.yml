@@ -3,6 +3,8 @@ name: Backend build
 on:
   pull_request:
     branches: [main]
+  push:
+    branches: [feat/yupoo-product-import]
 
 permissions:
   contents: read
