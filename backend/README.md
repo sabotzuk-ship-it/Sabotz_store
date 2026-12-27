@@ -59,3 +59,5 @@ Exemplo de corpo JSON:
 ```
 
 `status` é opcional e assume `GALLERY PREVIEW`. Envie de 1 a 20 fotos, cada uma com até 5 MB; `base64` deve conter somente os dados codificados, sem prefixo `data:`. A categoria precisa existir nas configurações da loja. O preço e os custos são em GBP. A API gera o ID e a página do produto, grava o catálogo em `store_documents` (`name = products`) e salva as imagens em `store_images`, usando o caminho relativo completo como `name` — o mesmo caminho que entra em `fotos`.
+
+**Import API secret:** configure `IMPORT_API_KEY` in the environment of the existing Render Java service (`sabotz-store`), not in Vercel. Do not commit the key or put it in frontend code. The current Vercel rewrite already forwards `/api/*` to that Render service.
