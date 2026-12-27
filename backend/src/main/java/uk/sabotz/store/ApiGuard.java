@@ -42,6 +42,8 @@ class ApiGuard implements HandlerInterceptor, WebMvcConfigurer {
     public boolean preHandle(HttpServletRequest request, HttpServletResponse response, Object handler) throws IOException {
         response.setHeader("Cache-Control", "no-store");
         String path = request.getServletPath();
+        // This integration endpoint authenticates itself with x-api-key in Catalogue.
+        if (path.equals("/api/admin/import-product")) return true;
         if (!request.getMethod().equals("GET") && !request.getMethod().equals("HEAD")
                 && !"XMLHttpRequest".equals(request.getHeader("X-Requested-With"))) {
             return reject(response, 403, "The request could not be verified.");
