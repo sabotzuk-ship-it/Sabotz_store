@@ -3,8 +3,6 @@ name: Backend build
 on:
   pull_request:
     branches: [main]
-  push:
-    branches: [feat/yupoo-product-import]
 
 permissions:
   contents: read
@@ -22,3 +20,78 @@ jobs:
           cache: maven
       - name: Build backend
         run: mvn -B -f backend/pom.xml clean package
+      - name: Smoke-test Yupoo import against disposable H2 database
+        env:
+          PORT: "18080"
+          JDBC_DATABASE_URL: "jdbc:h2:mem:sabotz;MODE=PostgreSQL;DB_CLOSE_DELAY=-1"
+          DATABASE_USER: sa
+          ADMIN_USERNAME: ci-admin
+          ADMIN_PASSWORD: ci-only-password
+          SESSION_SECRET: ci-only-session-secret-which-is-long-enough
+          IMPORT_API_KEY: ci-only-import-secret
+          SECURE_COOKIES: "false"
+        run: |
+          set -euo pipefail
+          java -jar backend/target/store-backend-1.0.0.jar > /tmp/sabotz-backend.log 2>&1 &
+          server_pid=$!
+          trap 'kill "$server_pid" 2>/dev/null || true' EXIT
+
+          ready=0
+          for attempt in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:18080/api/products -o /tmp/products-before.json; then
+              ready=1
+              break
+            fi
+            if ! kill -0 "$server_pid" 2>/dev/null; then
+              cat /tmp/sabotz-backend.log
+              exit 1
+            fi
+            sleep 2
+          done
+          if [ "$ready" -ne 1 ]; then
+            cat /tmp/sabotz-backend.log
+            echo "Backend did not become ready."
+            exit 1
+          fi
+
+          cat > /tmp/import-payload.json <<'JSON'
+          {
+            "nome": "CI Import Smoke Test",
+            "marca": "SABOTZ",
+            "status": "GALLERY PREVIEW",
+            "categoria": "Shoes",
+            "preco": 120,
+            "sourcing": {
+              "supplierUrl": "https://example.com/supplier/item",
+              "itemCost": 42,
+              "shippingCost": 8
+            },
+            "photos": [
+              {
+                "mime": "image/png",
+                "base64": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC"
+              }
+            ]
+          }
+          JSON
+
+          curl -fsS -X POST http://127.0.0.1:18080/api/admin/import-product \
+            -H 'Content-Type: application/json' \
+            -H 'x-api-key: ci-only-import-secret' \
+            --data-binary @/tmp/import-payload.json -o /tmp/import-result.json
+
+          jq -e '.nome == "CI Import Smoke Test" and .sourcing.itemCost == 42 and (.fotos | length) == 1' /tmp/import-result.json
+          curl -fsS http://127.0.0.1:18080/api/products -o /tmp/products-after.json
+          jq -e '.[0].nome == "CI Import Smoke Test" and (.[0] | has("sourcing") | not)' /tmp/products-after.json
+
+          photo_path=$(jq -r '.fotos[0]' /tmp/import-result.json)
+          curl -fsS "http://127.0.0.1:18080/$photo_path" -o /tmp/imported-photo.png
+          printf '%s' 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC' | base64 -d > /tmp/expected-photo.png
+          cmp /tmp/expected-photo.png /tmp/imported-photo.png
+
+          http_code=$(curl -sS -o /tmp/unauthorised.json -w '%{http_code}' \
+            -X POST http://127.0.0.1:18080/api/admin/import-product \
+            -H 'Content-Type: application/json' \
+            --data-binary @/tmp/import-payload.json)
+          test "$http_code" = "401"
+          echo "Import endpoint, private sourcing fields, image storage, and API-key rejection passed."
