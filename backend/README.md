@@ -32,3 +32,30 @@ O primeiro início carrega o catálogo, as categorias e os pedidos dos JSON exis
 2. Configure `JDBC_DATABASE_URL` (exemplo `jdbc:postgresql://HOST:5432/sabotz?sslmode=require`), `DATABASE_USER`, `DATABASE_PASSWORD`, `ADMIN_USERNAME`, `ADMIN_PASSWORD` e `SECURE_COOKIES=true` no serviço Java. Para habilitar o e-mail, configure também `WELCOME_GMAIL_USER` e `WELCOME_GMAIL_APP_PASSWORD`. Mantenha essas configurações no provedor, fora do Git.
 3. No Vercel, encaminhe `/api/:path*` para `https://SEU-BACKEND/api/:path*` e `/assets/images/uploads/:path*` para `https://SEU-BACKEND/assets/images/uploads/:path*`, antes da regra que serve o Angular. A URL deve ser a do serviço Java publicado. O navegador continua fazendo as chamadas pelo domínio da loja.
 4. Antes de divulgar o endereço, confira o login no admin, o envio de uma foto e a exibição do produto na vitrine. Sessões ficam na memória da instância Java. Use uma instância inicialmente e espere novo login após reiniciar. Inclua o banco nos backups da loja.
+
+
+## Importação automática de produtos
+
+A integração externa (por exemplo, um importador Yupoo) pode criar produtos sem sessão do admin usando `POST /api/admin/import-product` e o header `x-api-key`. Configure `IMPORT_API_KEY` no ambiente do serviço Java com um segredo forte e mantenha-o fora do Git. Se a variável não estiver configurada, a rota responde `401`.
+
+Exemplo de corpo JSON:
+
+```json
+{
+  "nome": "Nike Air Max 95",
+  "marca": "Nike",
+  "status": "GALLERY PREVIEW",
+  "categoria": "Shoes",
+  "preco": 120,
+  "sourcing": {
+    "supplierUrl": "https://supplier.example/item/123",
+    "itemCost": 42,
+    "shippingCost": 8
+  },
+  "photos": [
+    { "filename": "front.jpg", "mime": "image/jpeg", "base64": "<BASE64_DA_IMAGEM>" }
+  ]
+}
+```
+
+`status` é opcional e assume `GALLERY PREVIEW`. Envie de 1 a 20 fotos, cada uma com até 5 MB; `base64` deve conter somente os dados codificados, sem prefixo `data:`. A categoria precisa existir nas configurações da loja. O preço e os custos são em GBP. A API gera o ID e a página do produto, grava o catálogo em `store_documents` (`name = products`) e salva as imagens em `store_images`, usando o caminho relativo completo como `name` — o mesmo caminho que entra em `fotos`.
